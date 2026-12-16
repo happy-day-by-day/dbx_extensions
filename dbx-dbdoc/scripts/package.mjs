@@ -13,7 +13,9 @@ function run(command,args,options={}) { return new Promise((resolve,reject)=>{co
 await fs.mkdir(path.join(root,'dist'),{recursive:true})
 const stage = await fs.mkdtemp(path.join(root,'dist/.universal-stage-'))
 try {
-  await Promise.all(['ui','assets'].map(name=>fs.cp(path.join(root,name),path.join(stage,name),{recursive:true})))
+  // 直接将本次前端构建写入独立归档目录，避免读到旧版本或并发构建的 UI。
+  await run(process.execPath,[path.join(root,'node_modules/vite/bin/vite.js'),'build','--outDir',path.join(stage,'ui')])
+  await fs.cp(path.join(root,'assets'),path.join(stage,'assets'),{recursive:true})
   await fs.copyFile(path.join(root,'manifest.json'),path.join(stage,'manifest.json'))
   await fs.mkdir(path.join(stage,'bin'),{recursive:true})
   for(const name of ['dbx-dbdoc','dbx-dbdoc.bat'])await fs.copyFile(path.join(root,'scripts/launchers',name),path.join(stage,'bin',name))

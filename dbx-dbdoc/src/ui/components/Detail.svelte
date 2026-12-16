@@ -13,7 +13,8 @@
   import EmptyState from './EmptyState.svelte'
   import Icon from './Icon.svelte'
 
-  let { state: app, dense, ondensitychange, embedded = false, instanceId = 'detail', onreferenced, onsql, onexport, onretry }: { state: AppState; embedded?: boolean; instanceId?: string; onreferenced?: (schema: string, table: string) => void; dense: boolean; ondensitychange: (dense: boolean) => void; onsql: () => void; onexport: () => void; onretry: () => void } = $props()
+  // 多表容器提供 ondeselect 以更新共享选区；单表文档不提供此操作。
+  let { state: app, dense, ondensitychange, embedded = false, instanceId = 'detail', onreferenced, onsql, onexport, onretry, ondeselect }: { state: AppState; embedded?: boolean; instanceId?: string; onreferenced?: (schema: string, table: string) => void; dense: boolean; ondensitychange: (dense: boolean) => void; onsql: () => void; onexport: () => void; onretry: () => void; ondeselect?: () => void } = $props()
   const tab = $derived(app.detailTab)
   let keyword = $state('')
   let indexKeyword = $state('')
@@ -131,6 +132,9 @@
         {#if !embedded}<div class="table-navigation" role="group" aria-label="表浏览历史"><button class="icon-btn" aria-label="返回上一张表" title="返回上一张表（Alt + ←）" disabled={!app.canGoBack} onclick={() => app.goBack()}><Icon name="back" size={15} /></button><button class="icon-btn" aria-label="前进到下一张表" title="前进到下一张表（Alt + →）" disabled={!app.canGoForward} onclick={() => app.goForward()}><Icon name="arrow" size={15} /></button></div>{/if}
         {#if !app.degraded}<div class="detail-actions"><button class="btn" aria-label="建表 SQL" title="建表 SQL" onclick={onsql} disabled={!app.detail || loading}><Icon name="code" size={15} /><span>建表 SQL</span></button>
           <button class="btn" aria-label="导出本表" title="导出本表" onclick={onexport} disabled={!app.detail || loading}><Icon name="export" size={15} /><span>导出本表</span></button></div>{/if}
+        {#if embedded && ondeselect}
+          <button type="button" class="icon-btn deselect-table" title="取消选中此表" aria-label={`取消选中 ${fullName}`} onclick={ondeselect}><Icon name="close" size={15} /></button>
+        {/if}
       </div>
       <div class="detail-meta">
         {#if app.selectedSchema && app.selectedSchema !== app.ctx.database}<span class="detail-schema" title={app.selectedSchema}>{app.selectedSchema}</span>{/if}
@@ -322,6 +326,7 @@
   .embedded .detail-meta { flex: 1; margin: 0; gap: 6px; }
   .embedded .detail-schema { padding-right: 6px; }
   .embedded .detail-actions { order: 2; gap: 2px; }
+  .deselect-table { order: 3; flex: none; width: 24px; min-height: 24px; padding: 3px; }
   .embedded .detail-actions .btn { width: 24px; min-height: 24px; padding: 3px; border: 0; background: transparent; box-shadow: none; color: var(--muted); }
   .embedded .detail-actions .btn:hover { color: var(--accent); background: var(--accent-weak); }
   .embedded .detail-actions .btn span { display: none; }
@@ -340,6 +345,7 @@
     .embedded .detail-header { flex-wrap: wrap; gap: 2px 8px; }
     .embedded .table-identity { flex: 1; max-width: calc(100% - 60px); }
     .embedded .detail-actions { order: 0; }
+    .deselect-table { order: 0; }
     .embedded .detail-meta { flex-basis: 100%; order: 1; }
   }
 </style>

@@ -1,0 +1,73 @@
+{
+  "version": "0.4.40",
+  "date": "2026-11-13",
+  "environment": "Headless local Chrome with cached PostgreSQL fixture and closed connection; mouse, keyboard and touch contexts; no real database",
+  "passed": true,
+  "checks": [
+    "hover opens without a click",
+    "crossing trigger/popup gap keeps menu open",
+    "mouse leave closes menu",
+    "current table checked and scrolled into view on open",
+    "selecting distant lazy table jumps and closes popup",
+    "arrow, Home/End, Enter, Escape and Tab keyboard support",
+    "outside click closes popup",
+    "schema-aware same-name selection",
+    "catalog filtering preserves choices",
+    "unmount closes popup",
+    "light/dark at 1280/900/720/390px without page overflow",
+    "navigation remains 34px high",
+    "touch tap opens and selects without hover"
+  ],
+  "layouts": [
+    {
+      "theme": "light",
+      "width": 1280,
+      "popupWidth": 520,
+      "popupBottom": 401.5
+    },
+    {
+      "theme": "light",
+      "width": 900,
+      "popupWidth": 423.984375,
+      "popupBottom": 401.5
+    },
+    {
+      "theme": "light",
+      "width": 720,
+      "popupWidth": 520,
+      "popupBottom": 711.5
+    },
+    {
+      "theme": "light",
+      "width": 390,
+      "popupWidth": 238.984375,
+      "popupBottom": 711.5
+    },
+    {
+      "theme": "dark",
+      "width": 1280,
+      "popupWidth": 520,
+      "popupBottom": 401.5
+    },
+    {
+      "theme": "dark",
+      "width": 900,
+      "popupWidth": 423.984375,
+      "popupBottom": 401.5
+    },
+    {
+      "theme": "dark",
+      "width": 720,
+      "popupWidth": 520,
+      "popupBottom": 711.5
+    },
+    {
+      "theme": "dark",
+      "width": 390,
+      "popupWidth": 238.984375,
+      "popupBottom": 711.5
+    }
+  ],
+  "queries": 0,
+  "pageErrors": []
+}

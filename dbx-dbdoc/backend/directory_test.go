@@ -16,6 +16,26 @@ import (
 
 var testName = "dbdoc-" + strings.Repeat("a", 64) + ".json"
 
+// 已满配额仍可复用同一身份；撤销后的旧授权不能复活。
+func TestReuseDirectoryAtQuota(t *testing.T) {
+	s, dir, id := testStore(t)
+	path := s.config.Locations[0].Path
+	for i := 1; i < maxLocations; i++ {
+		call(t, s, "request", map[string]any{"initialPath": filepath.Join(dir, fmt.Sprint(i))})
+	}
+	p := map[string]any{"initialPath": path}
+	got := call(t, s, "request", p).(map[string]any)
+	if got["id"] != id || got["created"] != false || len(s.config.Locations) != maxLocations {
+		t.Fatal("重复选择未复用已有授权", got)
+	}
+	expectCode(t, callErr(s, "request", map[string]any{"initialPath": filepath.Join(dir, "extra")}), "LIMIT_EXCEEDED")
+	call(t, s, "revoke", map[string]any{"grantId": id})
+	got = call(t, s, "request", p).(map[string]any)
+	if got["id"] == id || got["created"] != true {
+		t.Fatal("撤销后未生成新授权", got)
+	}
+}
+
 func call(t *testing.T, s *directoryStore, op string, p map[string]any) any {
 	t.Helper()
 	raw, _ := json.Marshal(p)

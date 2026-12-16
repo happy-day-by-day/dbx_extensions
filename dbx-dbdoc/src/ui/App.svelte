@@ -1,9 +1,11 @@
 <script lang="ts">
   import { onMount } from 'svelte'
+  import { createRefreshScope } from '../lib/refreshScope'
+
   import { getBridge, isDataAccessDenied, isConnectionNotOpen, onUnrecognizedContext } from '../lib/bridge'
   import { getAdapter, normalizeDbType } from '../lib/dialects/registry'
   import { connKeyOf, createSessionCache, loadCatalog, loadDetail } from '../lib/store'
-  import { loadOffline, saveOffline, finishOfflineSync, cacheAllTables, searchOfflineColumnMatches, withOfflineDetail, offlineTableKey, type OfflineDocument, type OfflineSyncIssue } from '../lib/offline'
+  import { loadOffline, saveOffline, finishOfflineSync, cacheAllTables, searchOfflineColumnMatches, stageOfflineDetail, offlineTableKey, type OfflineDocument, type OfflineSyncIssue } from '../lib/offline'
   import { loadRecent, rememberConnection, contextWithRecent } from '../lib/recent'
   import { cleanConnectionName, connectionLabel, connectionSubtitle } from '../lib/connectionLabels'
   import { databaseDocumentTitle } from '../lib/workbenchTitle'
@@ -38,7 +40,7 @@
   let syncFailed = $state(0)
   let syncTotal = $state(0)
   let cachedTableCount = $state(0)
-  let syncSeq = 0
+  const refreshScope = createRefreshScope()
   let sqlOpen = $state(false)
   let dialogState = $state.raw<AppState | null>(null)
   let exportOpen = $state(false)
@@ -53,7 +55,6 @@
   let detailDense = $state(false)
   let densityWrite = Promise.resolve()
   let bootSeq = 0
-  let catalogSeq = 0
   let disposed = false
   let offContext: (() => void) | undefined
   let gotContextEvent = false
@@ -71,28 +72,30 @@
       ?? scoped.find((t) => t.table_name.toLowerCase() === ctx.table!.toLowerCase()) ?? null
   }
 
+  /** 刷新当前整库；在目录检查前锁定任务，切库或销毁后旧任务不得更新工作台。 */
   async function refreshCatalog() {
     if (app.catalogRefreshing || syncBusy) return
     const bridge = getBridge()
     const ctx = { ...app.ctx }
     if (!bridge || !ctx.connectionId) return
-    const location = await bridge.getSnapshotDirectoryStatus?.()
-    if (location && location.status !== 'ready') { snapshotOpen = true; return }
+    // 首次异步等待前分配序号；boot 会使旧序号失效。
     const previous = offlineDocument
-    const seq = ++catalogSeq
-    const sync = ++syncSeq
-    const active = () => !disposed && seq === catalogSeq && sync === syncSeq
+    const { active, preflight } = refreshScope.begin(() => bridge.getSnapshotDirectoryStatus?.())
     const ref = refOf(ctx)
     app.catalogRefreshing = true
-    app.catalogError = ''
-    app.storageError = ''
-    app.offline = true
-    app.phase = 'ready'
-    syncIssues = []
-    syncDone = 0
-    syncFailed = 0
-    syncTotal = 0
     try {
+      const checked = await preflight()
+      if (!checked || !active()) return
+      const location = checked.value
+      if (location && location.status !== 'ready') { snapshotOpen = true; return }
+      app.catalogError = ''
+      app.storageError = ''
+      app.offline = true
+      app.phase = 'ready'
+      syncIssues = []
+      syncDone = 0
+      syncFailed = 0
+      syncTotal = 0
       let type = normalizeDbType(ctx.dbType ?? app.dbType)
       if (type === 'unknown' && !ctx.dbType) {
         const probe = await bridge.queryData({ connectionId: ctx.connectionId, database: ctx.database, sql: 'SELECT 1', maxRows: 1 })
@@ -114,7 +117,7 @@
       // All fetched metadata stays private until the complete snapshot is saved.
       const catalog = await loadCatalog(bridge, adapter, ctx.connectionId, ref)
       if (!active()) return
-      let staged: OfflineDocument = { version: 1, savedAt: Date.now(), catalog, details: {} }
+      const staged: OfflineDocument = { version: 1, savedAt: Date.now(), catalog, details: {} }
       syncBusy = true
       syncTotal = catalog.tables.length
       await cacheAllTables(catalog.tables,
@@ -122,11 +125,11 @@
           shouldContinue: active,
           onIssue: (issue) => { if (active()) syncIssues = [...syncIssues, issue] },
           onProgress: (done, failed) => { if (active()) { syncDone = done; syncFailed = failed } },
-          onDetail: (detail) => { if (active()) staged = withOfflineDetail(staged, detail) }
+          onDetail: (detail) => { if (active()) stageOfflineDetail(staged, detail) }
         })
       if (!active()) return
       const committed = await finishOfflineSync(staged, syncDone, syncFailed,
-        (document) => active() ? persistOffline(bridge, ctx, document) : Promise.resolve(false), previous, active)
+        (document) => active() ? persistOffline(bridge, ctx, document, active) : Promise.resolve(false), previous, active)
       if (!active()) return
       if (!committed || committed === previous) {
         app.catalogError = catalog.truncated ? '表目录未能完整读取，本次刷新未替换本地缓存。'
@@ -169,19 +172,20 @@
 
   function syncAllDocuments() { return refreshCatalog() }
 
-  async function persistOffline(bridge: NonNullable<ReturnType<typeof getBridge>>, ctx: PluginContext, doc: OfflineDocument) {
+  /** 保存捕获的库快照；只有仍拥有工作台的刷新任务可以更新保存错误。 */
+  async function persistOffline(bridge: NonNullable<ReturnType<typeof getBridge>>, ctx: PluginContext, doc: OfflineDocument, active: () => boolean) {
     let storageMessage = ''
     const saved = await saveOffline(bridge, ctx, doc, (message) => { storageMessage = message })
-    if (!disposed && ctx.connectionId === app.ctx.connectionId && ctx.database === app.ctx.database) {
+    if (active()) {
       app.storageError = saved ? '' : `离线文档未能保存到本地：${maskUuids(storageMessage || '当前 DBX 不支持持久存储')}。请检查存储支持或可用空间后刷新。`
     }
     return saved
   }
 
+  /** 按当前连接和数据库初始化文档，先作废上一轮刷新，避免迟到的结果覆盖新库。 */
   async function boot() {
     const seq = ++bootSeq
-    catalogSeq += 1
-    syncSeq += 1
+    refreshScope.invalidate()
     syncBusy = false
     syncDone = 0
     syncFailed = 0
@@ -361,8 +365,7 @@
     return () => {
       disposed = true
       bootSeq += 1
-      catalogSeq += 1
-      syncSeq += 1
+      refreshScope.invalidate()
       offContext?.()
       offDiagnostic()
       window.removeEventListener('dbx-plugin-env', onEnv)
@@ -437,9 +440,10 @@
     void boot()
   }
   function changeResource() { pickerCacheChanged = false; pickerOpen = true }
+  /** 清除指定库的内存缓存，仅当连接、库名和数据库类型均匹配时重置当前文档。 */
   function cacheCleared(ctx: PluginContext) {
     if (ctx.connectionId) cache.clear(connKeyOf(ctx.connectionId, refOf(ctx)))
-    if (ctx.connectionId !== app.ctx.connectionId || ctx.database !== app.ctx.database
+    if (ctx.connectionId !== app.ctx.connectionId || (ctx.database ?? '') !== (app.ctx.database ?? '')
       || normalizeDbType(ctx.dbType ?? '') !== normalizeDbType(app.dbType)) return
     pickerCacheChanged = true
     offlineDocument = null
@@ -555,7 +559,7 @@
 {#if sqlOpen}<SqlDialog state={dialogState ?? app} onclose={() => (sqlOpen = false)} />{/if}
 {#if exportOpen}<ExportDialog state={dialogState ?? app} initialMode={exportMode} getOfflineDocument={() => offlineDocument} onclose={() => (exportOpen = false)} />{/if}
 {#if pickerOpen}<div class="resource-overlay"><Guide onsnapshot={() => snapshotOpen = true} {snapshotChanged} context={{ ...app.ctx, dbType: app.dbType }}
-  diagnostics={app.diagMessage || null} onopen={chooseResource} syncBlocked={app.catalogRefreshing || syncBusy} oncachecleared={cacheCleared} oncacheupdated={(target) => { if (target.connectionId === app.ctx.connectionId && target.database === app.ctx.database) pickerCacheChanged = true }} onclose={closeResourcePicker} returnLabel={app.phase === 'ready' ? '返回文档' : '返回'} /></div>{/if}
+  diagnostics={app.diagMessage || null} onopen={chooseResource} syncBlocked={app.catalogRefreshing || syncBusy} oncachecleared={cacheCleared} oncacheupdated={(target) => { if (target.connectionId === app.ctx.connectionId && (target.database ?? '') === (app.ctx.database ?? '')) pickerCacheChanged = true }} onclose={closeResourcePicker} returnLabel={app.phase === 'ready' ? '返回文档' : '返回'} /></div>{/if}
 
 </div>
 

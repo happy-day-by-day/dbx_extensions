@@ -8,6 +8,11 @@
 
 html, body { margin: 0; height: 100%; }
 
+/* DBX 可能在隐藏标签页中加载插件。等面板有宽度再排版，避免 WebKit 沿用未缩放的根布局。 */
+@media (width: 0px) {
+  html { display: none; }
+}
+
 body {
   font-family: var(--font-sans, system-ui), -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
   font-size: 13px;

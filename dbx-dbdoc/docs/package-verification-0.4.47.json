@@ -1,0 +1,60 @@
+{
+  "version": "0.4.47",
+  "target": "universal",
+  "sha256": "d798a7a852f7159da8d4e975112381d2ce95e99e383455972ad95801e4c1ffb7",
+  "size": 8526919,
+  "checksumsVerified": 14,
+  "manifestSemanticMatch": true,
+  "frontendAndAssetsMatch": true,
+  "hostApi": "^1.4",
+  "hostPatchRequired": false,
+  "backends": [
+    {
+      "target": "darwin-x64",
+      "bytes": 3309936,
+      "sha256": "1dc632d650dd655949954dc0dc292dbd0ab26200b0ac0a2bec8856524e61b55f",
+      "architectureVerified": true
+    },
+    {
+      "target": "darwin-arm64",
+      "bytes": 3121218,
+      "sha256": "18e7e90af627accc4b0894ca42f67b8461d6a07fc3c67e6378d0055f49a5522b",
+      "architectureVerified": true
+    },
+    {
+      "target": "linux-x64",
+      "bytes": 3309692,
+      "sha256": "2aa5eaa1a5225d755233626b590b1a35ae3aac076e66d9c4aba173275131ed34",
+      "architectureVerified": true
+    },
+    {
+      "target": "linux-arm64",
+      "bytes": 3145852,
+      "sha256": "eaab27ba5d13bbe7b57b892ed4ac389f4a4e0b7e459d0d9b820b193ac0d8215c",
+      "architectureVerified": true
+    },
+    {
+      "target": "windows-x64",
+      "bytes": 3428864,
+      "sha256": "f9a1ea8aeb25ccb1433fff12e70c9357000d3bab885ceed55e0901bb55b0a444",
+      "architectureVerified": true
+    },
+    {
+      "target": "windows-arm64",
+      "bytes": 3141632,
+      "sha256": "56cca1001167bc57a5e6aedd8f4ef2de5bebd61ca9f4fabe5d15a04631781a20",
+      "architectureVerified": true
+    }
+  ],
+  "packagedLauncherProtocol": {
+    "passed": true,
+    "platform": "darwin",
+    "arch": "arm64",
+    "restartedProcesses": 3,
+    "snapshotBytes": 4400000,
+    "customDirectoryRestored": true,
+    "interruptedWriteKeepsPrevious": true,
+    "extractionWithoutExecutableBitsSupported": true
+  },
+  "signed": false
+}

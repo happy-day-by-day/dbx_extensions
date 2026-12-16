@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { clearOffline, cacheAllTables, finishOfflineSync, exportOfflineSchema, searchOfflineColumnMatches, loadOffline, offlineKey, offlineTableKey, saveOffline, withOfflineDetail, type OfflineDocument } from './offline'
 import type { DbxBridge } from './types'
 import type { TableDetail } from './markdown'
+import { stageOfflineDetail } from './offline'
 
 const ctx = { connectionId: 'c1', database: 'shop', dbType: 'mysql' }
 const detail = (schema = 'shop', name = 'orders'): TableDetail => ({
@@ -73,11 +74,11 @@ describe('offline documents', () => {
   it('tolerates corrupt snapshots, failed reads, and malformed detail entries', async () => {
     const storage = new Map([[offlineKey(ctx), '{bad']])
     const bridge = host(storage)
-    expect(await loadOffline(bridge, ctx)).toBeNull()
+    await expect(loadOffline(bridge, ctx)).rejects.toThrow('快照损坏')
     storage.set(offlineKey(ctx), JSON.stringify({ ...document(), details: { bad: { value: {} } } }))
     expect((await loadOffline(bridge, ctx))?.details).toEqual({})
     vi.mocked(bridge.storageGet).mockRejectedValue(new Error('unavailable'))
-    expect(await loadOffline(bridge, ctx)).toBeNull()
+    await expect(loadOffline(bridge, ctx)).rejects.toThrow('unavailable')
   })
   it('serializes saves and recovers after a storage failure', async () => {
     const bridge = host()
@@ -95,6 +96,23 @@ describe('offline documents', () => {
 })
 
 describe('whole database offline sync', () => {
+  it('大目录逐表填充同一私有索引，不污染上一版快照', () => {
+    const previous = document(), staged = document(), index = staged.details
+    for (let n = 0; n < 4000; n++) stageOfflineDetail(staged, detail('db', String(n)))
+    expect(staged.details).toBe(index)
+    expect(Object.keys(index)).toHaveLength(4000)
+    expect(previous.details).toEqual({})
+  })
+  it('keeps the previous snapshot when catalog and detail column counts diverge', async () => {
+    const previous = document(), row = { ...detail().table, column_count: 3 }
+    const staged = { ...document(), catalog: { tables: [row], truncated: false } }
+    const persist = vi.fn(), onDetail = vi.fn(), progress = vi.fn()
+    await cacheAllTables([row], async () => detail(), { shouldContinue: () => true, onDetail, onProgress: progress })
+    expect(progress).toHaveBeenLastCalledWith(1, 1)
+    expect(onDetail).not.toHaveBeenCalled()
+    expect(await finishOfflineSync(staged, 1, 1, persist, previous)).toBe(previous)
+    expect(persist).not.toHaveBeenCalled()
+  })
   it('loads every table without requiring visits and preserves schema identity', async () => {
     const tables = Array.from({ length: 140 }, (_, i) => detail(i % 2 ? 'a' : 'b', `table${i}`).table)
     const load = vi.fn(async (table) => detail(table.table_schema, table.table_name))
@@ -310,6 +328,7 @@ describe('atomic replacement of the full offline document', () => {
     const row = detail('public', name)
     row.table.table_comment = comment
     row.columns = [{ column_name: name + '_id', column_comment: comment }] as TableDetail['columns']
+    row.table.column_count = row.columns.length
     const doc = withOfflineDetail({ ...document(), savedAt: 100, catalog: { tables: [row.table], truncated: false } }, row)
     doc.details[offlineTableKey('public', name)].savedAt = 200
     doc.lastSyncedAt = 50

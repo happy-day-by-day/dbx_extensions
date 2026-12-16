@@ -1,4 +1,7 @@
+/** 快照目录授权，供工作台恢复目录、检查可用性和控制分块读写。 */
 export interface DirectoryGrant {
+  /** 仅 request 返回；本次是否新建，决定配置失败时能否回滚授权。 */
+  created?: boolean
   id: string; displayName: string; displayPath: string; mode: 'read' | 'readwrite';
   status: 'unchecked' | 'ready' | 'unavailable' | 'identityChanged' | 'revoked';
   persistent: boolean; preferred: boolean; createdAt: number; chunkBytes: number; maxFileBytes: number

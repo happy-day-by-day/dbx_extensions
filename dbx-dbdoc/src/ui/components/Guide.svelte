@@ -1,9 +1,8 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte'
-  import type { RecentConnection } from '../../lib/recent'
   import { cleanConnectionName } from '../../lib/connectionLabels'
-  import { groupConnections, documentResources, loadLocalDocumentList, summarizeDocumentCache, type DocumentCacheSummary, type DocumentResource, type ResourceConnection } from '../../lib/resources'
-  import { getAdapter, normalizeDbType } from '../../lib/dialects/registry'
+  import { documentResources, loadDocumentList, summarizeDocumentCache, type DocumentCacheSummary, type DocumentResource, type ResourceConnection } from '../../lib/resources'
+  import { normalizeDbType } from '../../lib/dialects/registry'
   import { maskUuids } from '../../lib/display/masking'
   import { getBridge } from '../../lib/bridge'
   import type { PluginContext } from '../../lib/types'
@@ -14,18 +13,25 @@
   import ClearCacheDialog from './ClearCacheDialog.svelte'
   import type { BatchTarget } from '../../lib/batchRefresh'
 
+  /** 文档选择器接收当前会话和同步状态，将打开文档、生成和清理结果通知工作台。 */
   let { onsnapshot, snapshotChanged = 0, context = {}, diagnostics = null, onopen, onclose, oncacheupdated, oncachecleared, syncBlocked = false, returnLabel = '返回文档' }:
     { onsnapshot?: () => void; snapshotChanged?: number; context?: PluginContext; diagnostics?: string | null;
       onopen: (context: PluginContext) => void; onclose?: () => void; oncacheupdated?: (target: BatchTarget) => void; oncachecleared?: (context: PluginContext) => void; syncBlocked?: boolean; returnLabel?: string } = $props()
 
   let batchOpen = $state(false)
-  let clearTarget = $state<DocumentResource | null>(null)
+  let clearTargets = $state<DocumentResource[]>([])
+  let clearAll = $state(false)
   let searchInput = $state<HTMLInputElement>()
-  const clearContext = $derived<PluginContext>(clearTarget ? {
-    connectionId: clearTarget.connection.connectionId, database: clearTarget.database,
-    dbType: normalizeDbType(clearTarget.connection.dbType), name: clearTarget.connection.name
-  } : {})
-  let recent = $state<RecentConnection[]>([])
+  const clearContexts = $derived(clearTargets.map((target) => ({
+    context: {
+      connectionId: target.connection.connectionId, database: target.database,
+      dbType: normalizeDbType(target.connection.dbType), name: target.connection.name
+    },
+    connectionName: connectionNameOf(target.connection)
+  })))
+  let resourceConnections = $state<ResourceConnection[]>([])
+  let unnamedDisconnected = $state<string[]>([])
+  let hostDocumentKeys = $state(new Set<string>())
   let loading = $state(true)
   let databaseQuery = $state('')
   let cachedOnly = $state(false)
@@ -43,17 +49,31 @@
   let failureDatabase = $state<string | undefined>()
   let openingDatabase = $state<string | null>(null)
   let request = 0
-  const connections = $derived(groupConnections(recent, context))
+  /** 默认库与命名库均按精确键判断，保留可重试的读取错误行。 */
+  function visibleKey(id: string, database: string) {
+    const key = JSON.stringify([id, database])
+    return hostDocumentKeys.has(key) || (cacheEntries.has(key) && cacheEntries.get(key)!.state !== 'missing')
+  }
+  /** 只有确实读到的快照才参与计数与清理。 */
+  function hasCache(key: string) {
+    const state = cacheEntries.get(key)?.state
+    return state === 'ready' || state === 'partial'
+  }
+  const connections: ResourceConnection[] = $derived(resourceConnections.map((connection) => ({
+    ...connection,
+    defaultDatabase: connection.defaultDatabase && visibleKey(connection.connectionId, ''),
+    databases: connection.databases.filter(database => visibleKey(connection.connectionId, database))
+  })).filter((connection) => connection.databases.length || connection.defaultDatabase))
   const selected = $derived(connections.find((connection) => connection.connectionId === context.connectionId) ?? connections[0])
   const selectedLabel = $derived(selected ? connectionNameOf(selected) : '')
   const resolvedType = $derived(selected?.dbType ?? '')
-  const useCurrent = $derived(selected && !getAdapter(selected.dbType)?.listDatabases && !selected.databases.length)
   const documents = $derived(documentResources(connections))
-  const visibleDatabases = $derived(documents.filter((document) => [document.database, connectionNameOf(document.connection)]
+  const visibleDatabases = $derived(documents.filter((document) => [document.database || '默认数据库', connectionNameOf(document.connection)]
     .some((value) => value.toLocaleLowerCase().includes(databaseQuery.trim().toLocaleLowerCase())))
-    .filter((document) => !cachedOnly || (cacheEntries.has(document.key) && cacheEntries.get(document.key)!.state !== 'missing'))
+    .filter((document) => !cachedOnly || hasCache(document.key))
     .sort(compareDocuments))
-  const cachedCount = $derived(documents.filter((document) => cacheEntries.has(document.key) && cacheEntries.get(document.key)!.state !== 'missing').length)
+  const cachedDocuments = $derived(documents.filter((document) => hasCache(document.key)))
+  const cachedCount = $derived(cachedDocuments.length)
 
   function connectionNameOf(connection: ResourceConnection) {
     return cleanConnectionName(connection.name, connection.connectionId) || `未命名连接 ${connections.indexOf(connection) + 1}`
@@ -83,8 +103,10 @@
   function formatTime(value: number | null) {
     return value ? new Date(value).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '尚无成功记录'
   }
+  /** 按文档键生成缓存状态文案，区分读取失败、尚未检查和首次同步。 */
   function cacheLabel(key: string) {
     const entry = cacheEntries.get(key)
+    if (entry?.state === 'error') return '缓存读取失败'
     return entry ? entry.state === 'ready' ? '本地缓存' : entry.state === 'partial' ? '缓存不完整' : '待首次同步' : databaseLoading ? '检查中…' : '未读取缓存'
   }
 
@@ -92,18 +114,22 @@
   $effect(() => { if (snapshotChanged) void refreshList() })
   onDestroy(() => { request += 1 })
 
+  /** 重新读取库目录和缓存状态；过期请求不得覆盖最新列表或未连接提示。 */
   async function refreshList() {
     const seq = ++request
     databaseLoading = true
     databaseError = ''
     openFailed = false
     try {
-      const snapshot = await loadLocalDocumentList(getBridge(), context)
+      const snapshot = await loadDocumentList(getBridge(), context, () => seq === request)
       if (seq !== request) return
-      recent = snapshot.recent
+      resourceConnections = snapshot.connections
+      unnamedDisconnected = snapshot.unnamedDisconnected
+      hostDocumentKeys = snapshot.hostDocumentKeys
       cacheEntries = snapshot.cacheEntries
+      databaseError = snapshot.issues.join('；')
     } catch (err) {
-      if (seq === request) databaseError = `本地文档列表未更新：${maskUuids(err instanceof Error ? err.message : String(err))}`
+      if (seq === request) databaseError = `数据库列表未更新：${maskUuids(err instanceof Error ? err.message : String(err))}`
     } finally {
       if (seq === request) { databaseLoading = false; loading = false }
     }
@@ -131,16 +157,25 @@
   function cacheUpdated(target: BatchTarget) {
     oncacheupdated?.(target)
   }
-  function cacheCleared() {
-    if (!clearTarget) return
+  /** 空闲时锁定待清理的数据库列表，all 控制是否显示全量清理警告。 */
+  function openClear(targets: DocumentResource[], all = false) {
+    if (syncBlocked || databaseLoading || openingDatabase !== null || !targets.length) return
+    clearAll = all
+    clearTargets = [...targets]
+  }
+  /** 每个库清理成功后立即更新摘要，作废可能返回旧缓存状态的列表请求。 */
+  function cacheCleared(ctx: PluginContext) {
+    const target = clearTargets.find((entry) => entry.connection.connectionId === ctx.connectionId && entry.database === ctx.database)
+    if (!target) return
     // Invalidate pending list reads before updating local counts and sort keys.
     request += 1
     databaseLoading = false
-    cacheEntries = new Map(cacheEntries).set(clearTarget.key, summarizeDocumentCache(null))
-    oncachecleared?.(clearContext)
+    cacheEntries = new Map(cacheEntries).set(target.key, summarizeDocumentCache(null))
+    oncachecleared?.(ctx)
   }
+  /** 关闭清理弹窗并在原触发控件消失时将焦点移回搜索框。 */
   function closeClear() {
-    clearTarget = null
+    clearTargets = []
     queueMicrotask(() => {
       if (!document.activeElement || document.activeElement === document.body) searchInput?.focus()
     })
@@ -156,24 +191,30 @@
 </script>
 
 <svelte:window onkeydown={(event) => {
-  if (batchOpen || clearTarget || event.key !== 'Escape') return
+  if (batchOpen || clearTargets.length || event.key !== 'Escape') return
   if (onclose) { event.preventDefault(); onclose() }
 }} />
 
-<section class="switcher" inert={batchOpen || clearTarget !== null} role={onclose ? 'dialog' : 'region'} aria-modal={onclose ? true : undefined} aria-label="选择连接与数据库" use:focusPicker>
+<section class="switcher" inert={batchOpen || clearTargets.length > 0} role={onclose ? 'dialog' : 'region'} aria-modal={onclose ? true : undefined} aria-label="选择连接与数据库" use:focusPicker>
   <header class="switcher-topbar">
     <div class="switcher-brand"><span class="brand-icon"><Icon name="database" size={18} /></span><strong>数据库文档</strong><span class="topbar-separator">/</span><span>切换文档</span></div>
-    <div class="topbar-actions">{#if onsnapshot}<SnapshotDirectoryButton onclick={onsnapshot} disabled={syncBlocked || batchOpen} />{/if}<button class="btn batch-trigger" disabled={syncBlocked || databaseLoading || openingDatabase !== null} title={syncBlocked ? '请等待当前文档同步完成' : '读取已连接连接下的数据库列表并批量生成整库文档'} onclick={() => void openBatch()}><Icon name="refresh" size={14} />批量生成文档</button>
+    <div class="topbar-actions">{#if onsnapshot}<SnapshotDirectoryButton onclick={onsnapshot} disabled={syncBlocked || batchOpen} />{/if}<button class="btn clear-all-trigger" disabled={syncBlocked || databaseLoading || openingDatabase !== null || cachedCount === 0} title={syncBlocked ? '请等待当前文档同步完成' : '清理所有数据库文档的本地缓存，不受搜索和筛选影响'} onclick={() => openClear(cachedDocuments, true)}><Icon name="trash" size={14} />一键清理缓存</button><button class="btn batch-trigger" disabled={syncBlocked || databaseLoading || openingDatabase !== null} title={syncBlocked ? '请等待当前文档同步完成' : '读取已连接连接下的数据库列表并批量生成整库文档'} onclick={() => void openBatch()}><Icon name="refresh" size={14} />批量生成文档</button>
     {#if onclose}<button class="btn return-button" onclick={onclose}><Icon name="back" size={14} />{returnLabel}</button>{/if}</div>
   </header>
 
   <div class="switcher-body">
     <main class="documents-pane">
-      {#if databaseError}<div class="list-error" role="alert"><Icon name="database" size={17} /><div><strong>{openFailed ? '暂时无法打开文档' : '暂时无法刷新本地列表'}</strong><p>{databaseError}</p></div><button class="text-btn" disabled={databaseLoading || openingDatabase !== null} onclick={retryFailure}>重试</button></div>{/if}
+      {#if databaseError}<div class="list-error" role="alert"><Icon name="database" size={17} /><div><strong>{openFailed ? '暂时无法打开文档' : '部分数据库信息未更新'}</strong><p>{databaseError}</p></div><button class="text-btn" disabled={databaseLoading || openingDatabase !== null} onclick={retryFailure}>重试</button></div>{/if}
+      {#if unnamedDisconnected.length && !databaseLoading}
+        <details class="connection-hint">
+          <summary>{unnamedDisconnected.length} 个连接需在 DBX 中打开后刷新，才能列出数据库</summary>
+          <ul>{#each unnamedDisconnected as name}<li>{name}</li>{/each}</ul>
+        </details>
+      {/if}
       {#if selected}
         <div class="documents-heading">
           <div class="heading-copy"><div class="heading-label">选择数据库文档</div><div class="connection-title"><h1 title={selectedLabel}>{selectedLabel}</h1><span class="engine-label">{resolvedType ? resolvedType.toUpperCase() : '数据库'}</span></div><p>点击数据库打开文档，优先读取本地缓存。</p></div>
-          <button class="btn list-refresh" aria-label="刷新数据库列表" title="重新读取本地文档记录和缓存状态" disabled={databaseLoading || openingDatabase !== null} onclick={() => void refreshList()}><span class:spinning={databaseLoading}><Icon name="refresh" size={15} /></span><span>{databaseLoading ? '读取中…' : '刷新列表'}</span></button>
+          <button class="btn list-refresh" aria-label="刷新数据库列表" title="更新本地缓存、DBX 连接和数据库列表" disabled={databaseLoading || openingDatabase !== null} onclick={() => void refreshList()}><span class:spinning={databaseLoading}><Icon name="refresh" size={15} /></span><span>{databaseLoading ? '读取中…' : '刷新列表'}</span></button>
         </div>
 
         <div class="documents-toolbar">
@@ -198,35 +239,35 @@
             <span></span>
           </div>
           {#each visibleDatabases as document (document.key)}
-            {@const database = document.database}
+            {@const database = document.database || '默认数据库'}
             {@const connectionLabel = connectionNameOf(document.connection)}
-            {@const current = document.connection.connectionId === context.connectionId && database === context.database}
-            {@const cached = cacheEntries.get(document.key)}
+            {@const current = document.connection.connectionId === context.connectionId && (document.database || undefined) === context.database}
+            {@const readError = cacheEntries.get(document.key)?.state === 'error'}
+            {@const cached = readError ? undefined : cacheEntries.get(document.key)}
             <div class="document-entry" class:current={current}>
             <button class="document-row" class:current={current} disabled={openingDatabase !== null}
-              aria-label={`打开数据库 ${database}，连接 ${connectionLabel}`} aria-current={current ? 'page' : undefined} onclick={() => void open(database, document.connection.connectionId)}>
-              <span class="document-identity"><span class="database-icon"><Icon name="database" size={18} /></span><span class="database-name"><span><strong title={database}>{database}</strong>{#if current}<small class="current-tag">当前文档</small>{/if}</span>{#if cached && cached.state !== 'missing'}<small>{cached.state === 'partial' ? `${cached.cachedTableCount} / ${cached.tableCount} 张表已缓存` : `${cached.tableCount} 张表`}</small>{:else}<small>{cached?.state === 'missing' ? '打开后可手动刷新，创建本地文档' : '读取缓存信息，不访问数据库'}</small>{/if}<small class="mobile-connection">连接：{connectionLabel}</small></span></span>
-              <span class="connection-cell connection-column">{connectionLabel}</span>
-              <span class="cache-cell"><span class="cache-label" class:cache-ready={cached?.state === 'ready'} class:cache-partial={cached?.state === 'partial'}><span class="cache-dot"></span>{cacheLabel(document.key)}</span><small class="mobile-date">{cached?.state !== 'missing' && cached ? formatTime(cached.lastSyncedAt) : '尚未同步'}</small></span>
+              aria-label={`打开数据库 ${database}，连接 ${connectionLabel}`} aria-current={current ? 'page' : undefined} onclick={() => void open(document.database || undefined, document.connection.connectionId)}>
+              <span class="document-identity"><span class="database-icon"><Icon name="database" size={18} /></span><span class="database-name"><span><strong title={database}>{database}</strong>{#if current}<small class="current-tag">当前文档</small>{/if}</span>{#if cached && cached.state !== 'missing'}<small>{cached.state === 'partial' ? `${cached.cachedTableCount} / ${cached.tableCount} 张表已缓存` : `${cached.tableCount} 张表`}</small>{:else}<small>{readError ? '无法读取本地文档' : '尚无本地文档'}</small>{/if}<small class="mobile-connection"><span>连接：{connectionLabel}</span>{#if document.connection.connected !== undefined}<span class="connection-status" class:is-connected={document.connection.connected}>{document.connection.connected ? '已连接' : '未连接'}</span>{/if}</small></span></span>
+              <span class="connection-cell connection-column"><span>{connectionLabel}</span>{#if document.connection.connected !== undefined}<small class="connection-status" class:is-connected={document.connection.connected}>{document.connection.connected ? '已连接' : '未连接'}</small>{/if}</span>
+              <span class="cache-cell"><span class="cache-label" class:cache-ready={cached?.state === 'ready'} class:cache-partial={cached?.state === 'partial'}><span class="cache-dot"></span>{cacheLabel(document.key)}</span><small class="mobile-date">{readError ? '同步时间未知' : cached?.state !== 'missing' && cached ? formatTime(cached.lastSyncedAt) : '尚未同步'}</small></span>
               <span class="sync-date date-column">{cached && cached.state !== 'missing' ? formatTime(cached.lastSyncedAt) : '—'}</span>
               <span class="row-action">{#if openingDatabase === document.key}<span class="spinner"></span>{:else}<Icon name={current ? 'check' : 'arrow'} size={16} />{/if}</span>
             </button>
-            {#if cached && cached.state !== 'missing'}<button class="clear-cache" title={syncBlocked ? '请等待当前文档同步完成' : '清除此库的本地缓存'} aria-label={`清除数据库 ${database} 的缓存，连接 ${connectionLabel}`} disabled={syncBlocked || databaseLoading || openingDatabase !== null} onclick={() => clearTarget = document}><Icon name="trash" size={14} /></button>{/if}
+            {#if cached && cached.state !== 'missing'}<button class="clear-cache" title={syncBlocked ? '请等待当前文档同步完成' : '清除此库的本地缓存'} aria-label={`清除数据库 ${database} 的缓存，连接 ${connectionLabel}`} disabled={syncBlocked || databaseLoading || openingDatabase !== null} onclick={() => openClear([document])}><Icon name="trash" size={14} /></button>{/if}
             </div>
           {/each}
-          {#if useCurrent && !databaseQuery && !cachedOnly}<button class="document-row current-session" disabled={openingDatabase !== null} onclick={() => void open()}><span class="document-identity"><span class="database-icon"><Icon name="database" size={18} /></span><span class="database-name"><strong>默认数据库</strong><small>打开当前连接的默认文档</small><small class="mobile-connection">连接：{selectedLabel}</small></span></span><span class="connection-cell connection-column">{selectedLabel}</span><span class="cache-cell">默认范围</span><span class="date-column"></span><Icon name="arrow" size={16} /></button>{/if}
-          {#if !visibleDatabases.length && (!useCurrent || databaseQuery || cachedOnly)}<div class="documents-empty" role="status">{#if databaseLoading}<span class="spinner"></span><h2>正在读取本地文档记录</h2>{:else}<Icon name={databaseQuery ? 'search' : 'database'} size={28} /><h2>{databaseQuery ? '没有匹配的数据库' : cachedOnly ? '还没有本地缓存' : '还没有最近使用的数据库'}</h2><p>{databaseQuery ? '换一个名称搜索，或清空搜索条件。' : cachedOnly ? '切换到全部数据库，打开文档后点击刷新即可创建缓存。' : '从 DBX 的数据库右键打开文档后，点击「刷新列表」更新本地记录。'}</p>{#if databaseQuery || cachedOnly}<button class="btn" onclick={() => { databaseQuery = ''; cachedOnly = false }}>查看全部数据库</button>{/if}{/if}</div>{/if}
+          {#if !visibleDatabases.length}<div class="documents-empty" role="status">{#if databaseLoading}<span class="spinner"></span><h2>正在读取数据库列表</h2>{:else}<Icon name={databaseQuery ? 'search' : 'database'} size={28} /><h2>{databaseQuery ? '没有匹配的数据库' : cachedOnly ? '还没有本地缓存' : '暂无可用数据库'}</h2><p>{databaseQuery ? '换一个名称搜索，或清空搜索条件。' : cachedOnly ? '尚未保存数据库文档。' : '暂未找到本地缓存或 DBX 数据库连接。'}</p>{#if databaseQuery || cachedOnly}<button class="btn" onclick={() => { databaseQuery = ''; cachedOnly = false }}>查看全部数据库</button>{/if}{/if}</div>{/if}
         </div>
       {:else}
-        <div class="first-use"><span class="first-use-icon"><Icon name="database" size={30} /></span><h1>{loading ? '正在打开最近文档' : '还没有数据库文档'}</h1><p>{loading ? '正在加载本地记录…' : '在 DBX 中右键点击连接或数据库，选择「查看数据库文档」。'}</p><small>打开过的数据库会保存在这里，后续可以直接切换。</small></div>
+        <div class="first-use"><span class="first-use-icon"><Icon name="database" size={30} /></span><h1>{loading ? '正在读取数据库列表' : '暂无可用数据库'}</h1><p>{loading ? '正在读取缓存和 DBX 连接…' : '暂未找到本地缓存或 DBX 数据库连接。'}</p><button class="btn" disabled={databaseLoading} onclick={() => void refreshList()}><Icon name="refresh" size={14} />刷新列表</button></div>
       {/if}
       {#if diagnostics}<details class="connection-diagnostics"><summary>连接诊断</summary><code>{diagnostics}</code></details>{/if}
     </main>
   </div>
 </section>
 
-{#if batchOpen}<BatchRefreshDialog {documents} onclose={() => void closeBatch()} onupdated={cacheUpdated} />{/if}
-{#if clearTarget}<ClearCacheDialog context={clearContext} connectionName={connectionNameOf(clearTarget.connection)} onclose={closeClear} oncleared={cacheCleared} />{/if}
+{#if batchOpen}<BatchRefreshDialog {documents} {context} onclose={() => void closeBatch()} onupdated={cacheUpdated} />{/if}
+{#if clearTargets.length}<ClearCacheDialog targets={clearContexts} all={clearAll} blocked={syncBlocked} onclose={closeClear} oncleared={cacheCleared} />{/if}
 
 <style>
   .switcher { height: 100%; min-height: 0; display: flex; flex-direction: column; background: var(--panel); overflow: auto; }
@@ -237,6 +278,7 @@
   .topbar-separator { color: var(--border); padding: 0 2px; }
   .topbar-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
   .batch-trigger { font-size: 12px; padding: 5px 10px; }
+  .clear-all-trigger { font-size: 12px; padding: 5px 10px; color: var(--danger); }
   .return-button { font-size: 12px; padding: 5px 10px; }
   .switcher-body { display: flex; flex: 1; min-height: 0; }
   h2 { margin: 0; font-size: 13px; font-weight: 600; }
@@ -290,8 +332,11 @@
   .database-name strong { font: 500 13px var(--mono); min-width: 0; overflow-wrap: anywhere; }
   .database-name small { font-size: 10px; color: var(--muted); }
   .database-name .current-tag { flex: none; padding: 1px 5px; border-radius: 4px; background: var(--accent-weak); color: var(--accent); font-size: 9px; }
-  .connection-cell { min-width: 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
-  .mobile-connection { display: none; overflow-wrap: anywhere; }
+  .connection-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+  .connection-status, .database-name .connection-status { display: inline-flex; align-items: center; align-self: flex-start; flex: none; padding: 0 5px; border: 1px solid color-mix(in srgb, var(--no-text) 18%, transparent); border-radius: 4px; background: var(--no-bg); color: var(--no-text); font-size: 10px; line-height: 16px; white-space: nowrap; }
+  .connection-status.is-connected, .database-name .connection-status.is-connected { border-color: color-mix(in srgb, var(--yes-text) 18%, transparent); background: var(--yes-bg); color: var(--yes-text); }
+  .mobile-connection { display: none; align-items: center; flex-wrap: wrap; gap: 3px 6px; overflow-wrap: anywhere; }
+  .mobile-connection > span:first-child { min-width: 0; }
   .cache-cell { display: flex; flex-direction: column; gap: 2px; color: var(--muted); font-size: 11px; }
   .cache-label { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
   .cache-dot { width: 5px; height: 5px; flex: none; border-radius: 50%; background: var(--muted); opacity: .45; }
@@ -308,15 +353,17 @@
   .list-error strong { font-weight: 600; }
   .list-error p { margin: 4px 0 0; color: var(--muted); overflow-wrap: anywhere; line-height: 1.7; }
   .list-error .text-btn { flex: none; }
+  .connection-hint { margin-bottom: 16px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+  .connection-hint summary { cursor: pointer; }
   .documents-empty, .first-use { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 54px 20px; min-height: 260px; text-align: center; color: var(--muted); }
   .documents-empty h2 { font-size: 14px; color: var(--text); }.documents-empty p { max-width: 360px; font-size: 12px; line-height: 1.8; margin: 0; }
   .documents-empty > :global(svg) { opacity: .65; }
   .documents-empty .btn { margin-top: 4px; font-size: 11px; }
-  .first-use { flex: 1; }.first-use h1 { font-size: 20px; color: var(--text); }.first-use p { max-width: 380px; margin: 0; font-size: 13px; line-height: 1.9; }.first-use small { font-size: 11px; }
+  .first-use { flex: 1; }.first-use h1 { font-size: 20px; color: var(--text); }.first-use p { max-width: 380px; margin: 0; font-size: 13px; line-height: 1.9; }
   .first-use-icon { display: grid; place-items: center; width: 64px; height: 64px; margin-bottom: 8px; border-radius: 15px; background: var(--accent-weak); color: var(--accent); }
   .connection-diagnostics { flex: none; padding-top: 15px; color: var(--muted); font-size: 10px; }.connection-diagnostics code { display: block; overflow-wrap: anywhere; }
   .spinning { animation: spin 1s linear infinite; }@keyframes spin { to { transform: rotate(360deg); } }
   @media(max-width:1000px) { .documents-pane { padding: 26px 22px 18px; }.list-columns, .document-row { grid-template-columns: minmax(0,1fr) minmax(100px,.65fr) 112px 125px 18px; column-gap: 10px; } }
-  @media(max-width:800px) { .connection-column { display: none; }.mobile-connection { display: block; }.date-column { display: none; }.mobile-date { display: block; }.list-columns, .document-row { grid-template-columns: minmax(0,1fr) 118px 18px; }.documents-toolbar { flex-wrap: wrap; gap: 10px; }.list-controls { width: 100%; }.database-search { flex: 1; min-width: 0; width: auto; }.mobile-sort { display: block; max-width: 145px; } }
+  @media(max-width:800px) { .connection-column { display: none; }.mobile-connection { display: flex; }.date-column { display: none; }.mobile-date { display: block; }.list-columns, .document-row { grid-template-columns: minmax(0,1fr) 118px 18px; }.documents-toolbar { flex-wrap: wrap; gap: 10px; }.list-controls { width: 100%; }.database-search { flex: 1; min-width: 0; width: auto; }.mobile-sort { display: block; max-width: 145px; } }
   @media(max-width:600px) { .switcher-topbar { padding: 10px 16px; min-height: 54px; }.topbar-separator, .topbar-separator + span { display: none; }.documents-pane { flex: 1; padding: 23px 16px 20px; }.documents-heading { margin-bottom: 22px; gap: 10px; align-items: flex-start; }h1 { font-size: 18px; }.connection-title { gap: 6px; }.heading-label { font-size: 10px; }.documents-heading p { font-size: 11px; line-height: 1.8; }.list-refresh { font-size: 11px; padding: 6px 8px; }.document-tabs { gap: 16px; }.list-columns, .document-row { grid-template-columns: minmax(0,1fr) 111px 16px; column-gap: 8px; }.list-columns { padding: 10px 6px; }.document-row { padding: 6px; }.database-icon { display: none; }.database-name strong { font-size: 12px; }.database-name small { font-size: 9px; line-height: 1.5; }.first-use { min-height: 260px; padding: 30px 12px; } }
 </style>

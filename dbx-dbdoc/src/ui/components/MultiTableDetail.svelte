@@ -8,6 +8,7 @@
   import MultiTableItem from './MultiTableItem.svelte'
   import EmptyState from './EmptyState.svelte'
   import Icon from './Icon.svelte'
+  import SelectedTableJump from './SelectedTableJump.svelte'
   let { state: app, sourceVersion, dense, ondensitychange, load, onsql, onexport, onrefresh }: {
     state: AppState; sourceVersion: number; dense: boolean
     ondensitychange: (dense: boolean) => void; load: (table: DbTable) => Promise<TableDetail>
@@ -102,13 +103,8 @@
 <section class="multi-detail" aria-label="多表文档">
   {#if tables.length}
     <nav class="multi-navigation" aria-label="已选表快速跳转">
-      <label for="selected-table-jump">已选表</label>
-      <select id="selected-table-jump" aria-label="跳转到已选表" value={currentKey} title={tables[currentIndex] ? `${tables[currentIndex].table_schema}.${tables[currentIndex].table_name}` : ''}
-        onchange={(event) => jumpTo(event.currentTarget.value)}>
-        {#each tables as table, index (tableSearchKey(table.table_schema, table.table_name))}
-          <option value={tableSearchKey(table.table_schema, table.table_name)}>{index + 1}. {table.table_schema ? `${table.table_schema}.` : ''}{table.table_name}{table.table_comment ? ` · ${table.table_comment}` : ''}</option>
-        {/each}
-      </select>
+      <span class="nav-label">已选表</span>
+      <SelectedTableJump {tables} {currentKey} onjump={jumpTo} />
       <span class="nav-position" role="status" aria-label={`当前第 ${currentIndex + 1} 张，共 ${tables.length} 张已选表`}>{currentIndex + 1} / {tables.length}</span>
       <button class="icon-btn" aria-label="上一张已选表" title="上一张已选表" disabled={currentIndex === 0} onclick={() => move(-1)}><Icon name="back" size={14} /></button>
       <button class="icon-btn" aria-label="下一张已选表" title="下一张已选表" disabled={currentIndex >= tables.length - 1} onclick={() => move(1)}><Icon name="arrow" size={14} /></button>
@@ -126,9 +122,7 @@
 <style>
   .multi-detail { flex: 1; display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; background: var(--bg); }
   .multi-navigation { flex: none; min-height: 34px; display: flex; align-items: center; gap: 6px; padding: 3px 10px; border-bottom: 1px solid var(--border); background: var(--panel); }
-  .multi-navigation label { flex: none; color: var(--muted); font-size: 11px; }
-  .multi-navigation select { flex: 1; width: 0; min-width: 0; max-width: 520px; padding: 4px 5px; border: 1px solid var(--border); border-radius: 4px; background: var(--panel); color: var(--text); font: 11px var(--mono); text-overflow: ellipsis; }
-  .multi-navigation select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .nav-label { flex: none; color: var(--muted); font-size: 11px; }
   .multi-navigation .icon-btn { min-width: 24px; min-height: 24px; padding: 3px; }
   .nav-position { margin-left: auto; flex: none; color: var(--muted); font: 10px var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
   .multi-documents { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 12px; padding: 10px; overscroll-behavior: contain; scroll-padding-top: 10px; }

@@ -1,0 +1,21 @@
+{
+  "passed": true,
+  "environment": "Chrome headless + 模拟DBX宿主 + 当前源码构建的快照后端",
+  "actualDatabaseConnectionTested": false,
+  "checks": [
+    "入口显示、弹窗默认聚焦取消，取消后所有缓存文件完全不变",
+    "原有逐库清理正常，同名其他连接的缓存不受影响",
+    "搜索与有缓存筛选只显示一库时仍确认清理两库，Escape只取消确认、不关闭切换页",
+    "桌面、390px窄屏与深色模式弹窗正常，确认按钮为红色实心，无页面横向溢出",
+    "清理期间禁止取消和重复提交，部分失败保留原缓存及时间并即时移除成功项",
+    "重试仅处理失败项，无缓存时入口禁用，列表记录与偏好保留，当前文档清空且禁用导出",
+    "后端与页面重启后旧宿主缓存不会复活，全程零数据库查询、零页面运行时异常"
+  ],
+  "validation": {
+    "svelteCheck": "0 errors, 0 warnings",
+    "unitTests": "25 files, 310 tests passed",
+    "productionBuild": "passed"
+  },
+  "databaseQueries": 0,
+  "pageErrors": []
+}

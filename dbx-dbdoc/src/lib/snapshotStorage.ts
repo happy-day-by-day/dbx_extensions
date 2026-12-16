@@ -147,16 +147,20 @@ export function createSnapshotStorage(host: Host) {
     }
     return JSON.stringify(recent)
   }
+  /** 按键读取快照，删除标记返回空值，已配置的目录不可用时报告错误以免恢复旧数据。 */
   async function get(key: string): Promise<string | null> {
     await restore()
     const legacy = () => host.storage?.get?.(key).then(rawString) ?? Promise.resolve(null)
     // A configured directory is authoritative, including deletion markers.
     // If it is unavailable, a legacy UI copy may predate a successful clear.
-    if (state.status !== 'ready' || !state.grant) return selected && key.startsWith(PREFIX) ? null : legacy()
+    if (state.status !== 'ready' || !state.grant) {
+      if ((selected || state.status === 'unavailable') && key.startsWith(PREFIX)) throw new Error(state.error || '快照目录暂不可用；原快照已保留')
+      return legacy()
+    }
     const grant = state.grant.id, path = await snapshotFileName(key)
     try {
       let raw = await readFile(grant, path)
-      const envelope = raw ? unpack(raw, key) : null
+      const envelope = raw !== null ? unpack(raw, key) : null
       // A durable deletion marker prevents old UI/native caches from being
       // imported again after restart, even if legacy cleanup was interrupted.
       if (envelope?.deleted) return null
@@ -200,6 +204,7 @@ export function createSnapshotStorage(host: Host) {
     }),
     status: () => serial(() => restore(true)),
     subscribe(cb: (state: SnapshotDirectoryStatus) => void) { listeners.add(cb); cb({ ...state }); return () => { listeners.delete(cb) } },
+    /** 按可选路径申请并切换快照目录，配置失败时仅回滚本次新增的授权。 */
     configure: (initialPath?: string) => serial(async () => {
       await restore()
       const previous = state.grant
@@ -216,7 +221,11 @@ export function createSnapshotStorage(host: Host) {
           }
         }
         await available().setPreferred(grant.id)
-      } catch (error) { await available().revoke(grant.id).catch(() => undefined); throw error }
+      } catch (error) {
+        // 只撤销本次创建的授权，不能破坏已配置的目录。
+        if (grant.created === true) await available().revoke(grant.id).catch(() => undefined)
+        throw error
+      }
       selected = grant.id; restored = true
       // The selected directory is durable in the backend even if UI storage is full.
       // The small UI preference is only a compatibility hint.

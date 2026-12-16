@@ -200,6 +200,8 @@ func (s *directoryStore) info(loc location, check bool) map[string]any {
 	}
 	return map[string]any{"id": loc.ID, "displayName": filepath.Base(loc.Path), "displayPath": loc.Path, "mode": "readwrite", "persistent": true, "preferred": loc.Preferred, "createdAt": loc.CreatedAt, "status": status, "chunkBytes": chunkBytes, "maxFileBytes": maxFileBytes}
 }
+
+// addLocation 为新目录登记授权；同一路径且身份未变时复用有效授权，不消耗配额。
 func (s *directoryStore) addLocation(path string) (location, error) {
 	if path == "" {
 		path = filepath.Join(s.dataDir, "documents-v2")
@@ -223,7 +225,8 @@ func (s *directoryStore) addLocation(path string) (location, error) {
 			active++
 		}
 	}
-	if active >= maxLocations {
+	_, statErr := os.Stat(path)
+	if active >= maxLocations && os.IsNotExist(statErr) {
 		return location{}, failure("LIMIT_EXCEEDED", "快照目录配置过多，请停用不用的目录")
 	}
 	// Creation is explicit configuration only. Restore never creates a missing root.
@@ -242,6 +245,14 @@ func (s *directoryStore) addLocation(path string) (location, error) {
 	identity, err := identityAtRoot(root)
 	if err != nil {
 		return location{}, ioFailure(err)
+	}
+	for _, loc := range s.config.Locations {
+		if !loc.Revoked && loc.Path == path && loc.Identity == identity {
+			return loc, nil
+		}
+	}
+	if active >= maxLocations {
+		return location{}, failure("LIMIT_EXCEEDED", "快照目录配置过多，请停用不用的目录")
 	}
 	id, err := newID()
 	if err != nil {
@@ -307,6 +318,8 @@ func fileDigest(root *os.Root, name string) (*string, int64, error) {
 	return &value, size, nil
 }
 func sameEtag(a, b *string) bool { return a == nil && b == nil || a != nil && b != nil && *a == *b }
+
+// handle 按方法名和请求参数执行目录操作，申请授权时通过 created 告知调用方是否可回滚。
 func (s *directoryStore) handle(method string, raw json.RawMessage) (any, error) {
 	if !strings.HasPrefix(method, "snapshotDirectory/") {
 		return nil, failure("INVALID_ARGUMENT", "unknown snapshot method")
@@ -336,11 +349,14 @@ func (s *directoryStore) handle(method string, raw json.RawMessage) (any, error)
 	}
 	switch operation {
 	case "request":
+		before := len(s.config.Locations)
 		loc, err := s.addLocation(p.InitialPath)
 		if err != nil {
 			return nil, err
 		}
-		return s.info(loc, true), nil
+		result := s.info(loc, true)
+		result["created"] = len(s.config.Locations) > before
+		return result, nil
 	case "listGrants":
 		result := []any{}
 		for _, loc := range s.config.Locations {

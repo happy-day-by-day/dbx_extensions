@@ -2,7 +2,7 @@ import type { DbxBridge, HostConnection, PluginContext } from './types'
 import type { DocumentResource } from './resources'
 import { getAdapter, normalizeDbType } from './dialects/registry'
 import { loadCatalog, loadDetail } from './store'
-import { loadOffline, saveOffline, cacheAllTables, withOfflineDetail, finishOfflineSync, type OfflineDocument } from './offline'
+import { loadOffline, saveOffline, cacheAllTables, stageOfflineDetail, finishOfflineSync, type OfflineDocument } from './offline'
 import { isConnectionNotOpen, isDataAccessDenied } from './bridge'
 import { rememberConnection } from './recent'
 import { maskUuids } from './display/masking'
@@ -66,16 +66,18 @@ async function readDatabaseNames(bridge: DbxBridge, connectionId: string, databa
   return { names, complete: false }
 }
 
-// Enumerate only connections marked connected by the host.
-// Historical documents supply labels, never evidence that a name is a database.
+/** 枚举已连接会话的实际数据库。目录查询优先使用基础会话，仅在会话未打开时尝试宿主默认库和同连接的当前库；历史文档仅用于补充连接名称和类型。 */
 export async function discoverBatchTargets(bridge: DbxBridge, documents: DocumentResource[], options: {
+  connections?: HostConnection[]
+  /** DBX 当前打开的数据库，可在同一连接的基础会话不可用时读取目录。 */
+  context?: Pick<PluginContext, 'connectionId' | 'database'>
   shouldContinue?: () => boolean
   onConnection?: (name: string, current: number, total: number) => void
   onIssue?: (issue: BatchDiscoveryIssue) => void
 } = {}): Promise<BatchTarget[]> {
   const targets = new Map<string, BatchTarget>()
   const active = options.shouldContinue ?? (() => true)
-  const connected = (await connections(bridge)).filter((connection) => connection.connected)
+  const connected = (options.connections ?? await connections(bridge)).filter((connection) => connection.connected)
   for (const [index, connection] of connected.entries()) {
     if (!active()) break
     const known = documents.filter((document) => document.connection.connectionId === connection.connectionId)
@@ -86,10 +88,8 @@ export async function discoverBatchTargets(bridge: DbxBridge, documents: Documen
     const sql = databaseListSql(dbType)
     let issue = ''
     if (sql) {
-      // Prefer the host's base session, then its configured default database.
-      // Never try historical document names as sessions: they can be stale or
-      // contain table names, and the host may attempt to connect to them.
-      const sessions = connection.database ? [undefined, connection.database] : [undefined]
+      const currentDatabase = options.context?.connectionId === connection.connectionId ? options.context.database : undefined
+      const sessions = new Set([undefined, connection.database || undefined, currentDatabase || undefined])
       for (const session of sessions) {
         if (!active()) break
         try {
@@ -120,8 +120,7 @@ export function createBatchItems(targets: BatchTarget[]): BatchItem[] {
   return targets.map((target) => ({ key: batchKey(target), target, state: 'pending', message: '等待生成', done: 0, total: 0 }))
 }
 
-// Process databases sequentially; the bridge still enforces the shared four-query limit.
-// Stop requests finish the current database, then leave all remaining snapshots untouched.
+/** 按目标顺序生成快照，逐库报告进度并返回结果。收到停止请求后完成当前库，跳过后续库。 */
 export async function refreshBatch(
   bridge: DbxBridge, targets: BatchTarget[],
   options: { shouldContinue(): boolean; onUpdate(item: BatchItem): void; onCommitted?(target: BatchTarget): void }
@@ -153,7 +152,7 @@ export async function refreshBatch(
       const ref = { db: target.database, schema: null, table: null }
       update({ message: '读取表目录…' })
       const catalog = await loadCatalog(bridge, adapter, target.connectionId, ref)
-      let staged: OfflineDocument = { version: 1, savedAt: Date.now(), catalog, details: {} }
+      const staged: OfflineDocument = { version: 1, savedAt: Date.now(), catalog, details: {} }
       let done = 0
       let failed = 0
       let firstIssue = ''
@@ -161,7 +160,7 @@ export async function refreshBatch(
       await cacheAllTables(catalog.tables,
         (table) => loadDetail(bridge, adapter, target.connectionId, ref, table.table_schema, table.table_name), {
           shouldContinue: () => true,
-          onDetail: (detail) => { staged = withOfflineDetail(staged, detail) },
+          onDetail: (detail) => stageOfflineDetail(staged, detail),
           onIssue: (issue) => { if (!firstIssue) firstIssue = `${issue.schema}.${issue.table}：${issue.messages.join('；')}` },
           onProgress: (processed, failures) => { done = processed; failed = failures; update({ done, message: `已读取 ${done} / ${catalog.tables.length} 张表` }) }
         })

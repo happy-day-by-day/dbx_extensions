@@ -18,6 +18,12 @@
   let container: HTMLDivElement
   let visible = $state(false)
   let retry = $state(0)
+  /** 从工作台的多表选区移除当前 Schema 和表；重复触发无效，不删除文档缓存。 */
+  function deselectTable() {
+    if (parent.checkedTables.has(JSON.stringify([table.table_schema, table.table_name]))) {
+      parent.toggleCheckedTable(table)
+    }
+  }
   onMount(() => {
     if (typeof IntersectionObserver === 'undefined') { visible = true; return }
     const observer = new IntersectionObserver(entries => {
@@ -36,6 +42,8 @@
     })
   })
   $effect(() => { item.catalogSearch = parent.catalogSearch })
+  // 导出弹窗使用子工作台状态，需同步当前 Schema。
+  $effect(() => { item.schemaFilter = parent.schemaFilter })
   $effect(() => {
     if (!visible) return
     const selected = table
@@ -57,7 +65,7 @@
 
 <div class="multi-table-item" class:current bind:this={container} data-table={JSON.stringify([table.table_schema, table.table_name])} aria-current={current ? 'true' : undefined}>
   {#if visible}
-    <Detail state={item} {dense} {ondensitychange} embedded {instanceId} {onreferenced}
+    <Detail state={item} {dense} {ondensitychange} embedded {instanceId} {onreferenced} ondeselect={deselectTable}
       onsql={() => onsql(item)} onexport={() => onexport(item)} onretry={() => parent.offline ? onrefresh() : retry += 1} />
   {:else}
     <div class="placeholder" role="status"><strong>{table.table_schema}.{table.table_name}</strong><span>滚动到此处读取文档…</span></div>

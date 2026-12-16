@@ -11,7 +11,7 @@ function fixture() {
   const directory = {
     request: vi.fn(async (): Promise<DirectoryGrant | null> => {
       const g: DirectoryGrant = { id: `grant-${grants.length}`, displayName: 'snapshots', displayPath: `/tmp/snapshots-${grants.length}`, mode: 'readwrite', status: 'ready', persistent: true, preferred: false, createdAt: 1, chunkBytes: 524288, maxFileBytes: 536870912 }
-      grants.push(g); files.set(g.id, new Map()); return g
+      grants.push(g); files.set(g.id, new Map()); return { ...g, created: true }
     }),
     listGrants: vi.fn(async () => grants),
     setPreferred: vi.fn(async (id: string) => { for (const grant of grants) grant.preferred = grant.id === id }),
@@ -101,7 +101,7 @@ describe('authorized snapshot directories', () => {
     await s.configure(); await s.delete(key)
     f.legacy.set(key, 'stale UI'); f.grants[0].status = 'unavailable'
     const restarted = createSnapshotStorage(f.host)
-    expect(await restarted.get(key)).toBeNull()
+    await expect(restarted.get(key)).rejects.toThrow('原快照已保留')
     await expect(restarted.delete(key)).rejects.toThrow('原快照已保留')
     await expect(s.delete('dbdoc.recent')).rejects.toThrow('只能清除')
     expect(f.directory.request).toHaveBeenCalledTimes(1)
@@ -167,6 +167,15 @@ describe('authorized snapshot directories', () => {
     f.directory.commit.mockRejectedValueOnce(new Error('[DISK_FULL] full')); await expect(s.configure()).rejects.toThrow('DISK_FULL')
     expect((await createSnapshotStorage(f.host).status()).grant?.id).toBe('grant-0'); expect(f.grants[1].status).toBe('revoked')
     f.directory.request.mockResolvedValueOnce(null); expect(await s.configure()).toBe(false); expect((await s.status()).grant?.id).toBe('grant-0')
+  })
+  it('复用已有目录时迁移失败不会撤销历史授权', async () => {
+    const f = fixture(), s = createSnapshotStorage(f.host)
+    await s.configure()
+    f.directory.request.mockResolvedValueOnce({ ...f.grants[0], created: false })
+    f.directory.setPreferred.mockRejectedValueOnce(new Error('failed'))
+    await expect(s.configure()).rejects.toThrow('failed')
+    expect(f.directory.revoke).not.toHaveBeenCalled()
+    expect((await s.status()).status).toBe('ready')
   })
   it.each(['revoked', 'unavailable', 'identityChanged'] as const)('does not silently use another directory on %s', async (status) => {
     const f = fixture(), s = createSnapshotStorage(f.host); await s.configure(); await s.configure(); f.grants[1].status = status

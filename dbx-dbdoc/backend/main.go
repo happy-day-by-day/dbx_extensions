@@ -8,7 +8,8 @@ import (
 	sdk "github.com/t8y2/dbx/plugins/sdk/go/dbx-plugin-sdk"
 )
 
-const pluginVersion = "0.4.39"
+// pluginVersion 是后端初始化时返回给 DBX 的版本，须与插件清单一致。
+const pluginVersion = "0.4.47"
 
 func main() {
 	dir, err := sdk.EnsureDataDir()

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
-import { connectionMatches, groupConnections, documentResources, mergeDatabases, currentSessionDatabase, summarizeDocumentCache, loadLocalDocumentList, verifyDatabaseSession } from './resources'
-import type { DbxBridge } from './types'
-import { offlineKey, type OfflineDocument } from './offline'
+import { connectionMatches, groupConnections, documentResources, mergeDatabases, currentSessionDatabase, summarizeDocumentCache, loadLocalDocumentList, loadDocumentList, verifyDatabaseSession } from './resources'
+import type { DbxBridge, HostConnection } from './types'
+import { clearOffline, offlineKey, saveOffline, type OfflineDocument } from './offline'
 import type { RecentConnection } from './recent'
 import { cleanConnectionName, connectionLabel, connectionSubtitle } from './connectionLabels'
 
@@ -13,6 +13,25 @@ const recent: RecentConnection[] = [
 ]
 
 describe('资源选择器', () => {
+  it('默认库与命名库独立保存、列出和清理；坏快照不影响其他库', async () => {
+    const ctx = { connectionId: 'pg', dbType: 'postgres' }, named = { ...ctx, database: 'named' }
+    const values = new Map([['dbdoc.recent', JSON.stringify([null, 'named', 'bad'].map(database => ({ ...ctx, database }))) ]])
+    const bridge = { capabilities: { storage: true }, storageGet: async (k: string) => values.get(k) ?? null,
+      storageSet: async (k: string, v: string) => values.set(k, v), storageDelete: async (k: string) => values.delete(k)
+    } as unknown as DbxBridge
+    const doc: OfflineDocument = { version: 1, savedAt: 1, catalog: { tables: [], truncated: false }, details: {} }
+    await saveOffline(bridge, ctx, doc)
+    await saveOffline(bridge, named, doc)
+    values.set(offlineKey({ ...ctx, database: 'bad' }), '{')
+    const result = await loadDocumentList(bridge)
+    expect(documentResources(result.connections).map(d => d.database).sort()).toEqual(['', 'bad', 'named'])
+    expect(result.cacheEntries.get(JSON.stringify(['pg', 'bad']))?.state).toBe('error')
+    expect(result.issues.join()).toContain('快照损坏')
+    await clearOffline(bridge, { ...ctx, database: '' })
+    const reopened = await loadDocumentList(bridge)
+    expect(documentResources(reopened.connections).map(d => d.database).sort()).toEqual(['bad', 'named'])
+    expect(reopened.cacheEntries.get(JSON.stringify(['pg', 'named']))?.state).toBe('ready')
+  })
   it('同一连接归为一行，按最近使用排序，数据库去重且不跨连接混合', () => {
     const original = JSON.stringify(recent)
     expect(groupConnections(recent)).toEqual([
@@ -223,11 +242,12 @@ describe('document picker cache summaries', () => {
     expect(summarizeDocumentCache(doc)).toEqual({ state: 'partial', tableCount: 2, cachedTableCount: 1, lastSyncedAt: 200 })
   })
   it('marks truncated catalogs, warnings and stale details as incomplete', () => {
-    for (const reason of ['truncated', 'warning', 'stale']) {
+    for (const reason of ['truncated', 'warning', 'stale', 'missingColumns']) {
       const doc = document()
       if (reason === 'truncated') doc.catalog.truncated = true
       if (reason === 'warning') doc.details[JSON.stringify(['a', 'orders'])].value.warnings = ['索引未能读取']
       if (reason === 'stale') doc.details[JSON.stringify(['a', 'orders'])].savedAt = 50
+      if (reason === 'missingColumns') doc.catalog.tables[0].column_count = 3
       expect(summarizeDocumentCache(doc).state).toBe('partial')
     }
   })
@@ -236,5 +256,179 @@ describe('document picker cache summaries', () => {
     expect(summarizeDocumentCache(doc).lastSyncedAt).toBeNull()
     doc.catalog.tables = []
     expect(summarizeDocumentCache(doc)).toEqual({ state: 'ready', tableCount: 0, cachedTableCount: 0, lastSyncedAt: null })
+  })
+})
+
+describe('document picker caches and host databases', () => {
+  const snapshot = (partial = false): OfflineDocument => ({
+    version: 1, savedAt: 100, lastSyncedAt: 200,
+    catalog: { tables: [], truncated: partial }, details: {}
+  })
+  function fixture() {
+    const entries: RecentConnection[] = [
+      { connectionId: 'cache', name: '离线文档', dbType: 'postgres', database: 'shop', ts: 50 },
+      { connectionId: 'partial', name: '部分缓存', dbType: 'mysql', database: 'partial_db', ts: 40 },
+      { connectionId: 'online', name: '旧连接名', dbType: 'postgres', database: 'main', ts: 30 },
+      { connectionId: 'online', name: '旧连接名', dbType: 'postgres', database: 'stale_history', ts: 20 },
+      { connectionId: 'offline', name: '已删除旧名称', dbType: 'mysql', database: 'old_default', ts: 15 },
+      { connectionId: 'removed', name: '已删除连接', dbType: 'mysql', database: 'ghost', ts: 10 }
+    ]
+    const storage = new Map([
+      ['dbdoc.recent', JSON.stringify(entries)],
+      [offlineKey({ ...entries[0], database: entries[0].database ?? undefined }), JSON.stringify(snapshot())],
+      [offlineKey({ ...entries[1], database: entries[1].database ?? undefined }), JSON.stringify(snapshot(true))],
+      [offlineKey({ ...entries[2], database: entries[2].database ?? undefined }), JSON.stringify(snapshot())]
+    ])
+    const hosts: HostConnection[] = [
+      { connectionId: 'online', name: '在线环境', dbType: 'postgres', database: 'main', connected: true },
+      { connectionId: 'offline', name: '未连接环境', dbType: 'mysql', database: 'shop', connected: false },
+      { connectionId: 'no-default', name: '未指定默认库', dbType: 'mysql', connected: false }
+    ]
+    const bridge = {
+      capabilities: { storage: true, connectionsApi: true },
+      storageGet: vi.fn(async (key: string) => storage.get(key) ?? null),
+      storageSet: vi.fn(), getTableMetadata: vi.fn(),
+      getConnections: vi.fn(async () => hosts),
+      queryData: vi.fn(async (_request: { connectionId: string; database?: string; sql: string }) => ({
+        columns: [{ name: 'database_name' }], rows: [['main'], ['live']], truncated: false
+      }))
+    }
+    return { storage, hosts, bridge, api: bridge as unknown as DbxBridge }
+  }
+  const keys = (result: Awaited<ReturnType<typeof loadDocumentList>>) => documentResources(result.connections).map((document) => document.key).sort()
+
+  it('合并完整和部分缓存、在线目录、未连接默认库，排除仅有历史的旧入口', async () => {
+    const { bridge, api } = fixture()
+    const result = await loadDocumentList(api)
+    expect(keys(result)).toEqual([
+      ['cache', 'shop'], ['partial', 'partial_db'], ['online', 'main'], ['online', 'live'],
+      ['offline', 'shop']
+    ].map((pair) => JSON.stringify(pair)).sort())
+    expect(result.cacheEntries.get(JSON.stringify(['cache', 'shop']))?.state).toBe('ready')
+    expect(result.cacheEntries.get(JSON.stringify(['partial', 'partial_db']))?.state).toBe('partial')
+    expect(result.connections.find((connection) => connection.connectionId === 'online')).toMatchObject({ name: '在线环境', connected: true })
+    expect(result.connections.find((connection) => connection.connectionId === 'offline')?.connected).toBe(false)
+    expect(result.connections.find((connection) => connection.connectionId === 'cache')?.connected).toBeUndefined()
+    expect(bridge.getConnections).toHaveBeenCalledTimes(1)
+    expect(bridge.queryData).toHaveBeenCalledTimes(1)
+    expect(bridge.queryData.mock.calls.every(([request]) => request.connectionId === 'online')).toBe(true)
+    expect(bridge.storageSet).not.toHaveBeenCalled()
+    expect(bridge.getTableMetadata).not.toHaveBeenCalled()
+    expect(result.issues).toEqual([])
+    expect(result.unnamedDisconnected).toEqual(['未指定默认库'])
+  })
+
+  it('多库连接未配置默认库时逐项显示目录，只用同连接的当前数据库重试关闭的基础会话', async () => {
+    const { api, hosts, bridge } = fixture()
+    hosts.splice(0, hosts.length, { connectionId: 'online', name: '在线环境', dbType: 'mysql', connected: true })
+    bridge.queryData.mockRejectedValueOnce(new Error('Connection is not open')).mockResolvedValueOnce({
+      columns: [{ name: 'database_name' }], rows: [['main'], ['live'], ['information_schema']], truncated: false
+    })
+    const result = await loadDocumentList(api, { connectionId: 'online', database: 'main', dbType: 'mysql' })
+    const databases = documentResources(result.connections).filter(({ connection }) => connection.connectionId === 'online')
+    expect(databases.map(({ database }) => database).sort()).toEqual(['live', 'main'])
+    expect(bridge.queryData.mock.calls.map(([request]) => request.database)).toEqual([undefined, 'main'])
+    expect(result.issues).toEqual([])
+  })
+
+  it('缓存与同连接同名在线库合并，不混合其他连接的同名数据库', async () => {
+    const { api } = fixture()
+    const result = await loadDocumentList(api)
+    expect(keys(result).filter((key) => key === JSON.stringify(['online', 'main']))).toHaveLength(1)
+    expect(keys(result)).toContain(JSON.stringify(['cache', 'shop']))
+    expect(keys(result)).toContain(JSON.stringify(['offline', 'shop']))
+    expect(result.hostDocumentKeys.has(JSON.stringify(['online', 'main']))).toBe(true)
+    expect(result.hostDocumentKeys.has(JSON.stringify(['cache', 'shop']))).toBe(false)
+  })
+
+  it('清理后移除纯缓存条目，仍由宿主提供的数据库保留，无关历史不会补回来', async () => {
+    const { api, storage } = fixture()
+    for (const [key] of storage) if (key.startsWith('dbdoc.offline.v1.')) storage.delete(key)
+    const result = await loadDocumentList(api)
+    expect(keys(result)).toEqual([
+      ['online', 'main'], ['online', 'live'], ['offline', 'shop']
+    ].map((pair) => JSON.stringify(pair)).sort())
+    expect(result.cacheEntries.get(JSON.stringify(['online', 'main']))?.state).toBe('missing')
+  })
+
+  it('当前上下文只补入已连接连接的实际库，不将未连接的旧上下文当成数据库来源', async () => {
+    const { api } = fixture()
+    const active = await loadDocumentList(api, { connectionId: 'online', database: 'current', dbType: 'postgres' })
+    expect(keys(active)).toContain(JSON.stringify(['online', 'current']))
+    const stale = await loadDocumentList(api, { connectionId: 'offline', database: 'stale_history', dbType: 'mysql' })
+    expect(keys(stale)).not.toContain(JSON.stringify(['offline', 'stale_history']))
+  })
+
+  it('旧宿主无连接列表接口时保留缓存和当前库，不扫描历史或发送查询', async () => {
+    const { api, bridge } = fixture()
+    bridge.capabilities.connectionsApi = false
+    const result = await loadDocumentList(api, { connectionId: 'current', database: 'current_db', dbType: 'mysql' })
+    expect(keys(result)).toEqual([
+      ['cache', 'shop'], ['partial', 'partial_db'], ['online', 'main'], ['current', 'current_db']
+    ].map((pair) => JSON.stringify(pair)).sort())
+    expect(bridge.getConnections).not.toHaveBeenCalled()
+    expect(bridge.queryData).not.toHaveBeenCalled()
+    expect(result.connections.every((connection) => connection.connected === undefined)).toBe(true)
+  })
+
+  it('宿主列表读取失败仍可浏览缓存并报告错误，不把无缓存历史补入列表', async () => {
+    const { api, bridge } = fixture()
+    bridge.getConnections.mockRejectedValue(new Error('connection list unavailable'))
+    const result = await loadDocumentList(api)
+    expect(keys(result)).toEqual([['cache', 'shop'], ['partial', 'partial_db'], ['online', 'main']].map((pair) => JSON.stringify(pair)).sort())
+    expect(result.issues.join()).toContain('connection list unavailable')
+    expect(bridge.queryData).not.toHaveBeenCalled()
+  })
+
+  it('本地记录损坏或不可用时仍能列出宿主配置和已连接目录', async () => {
+    const { api, bridge } = fixture()
+    const read = bridge.storageGet.getMockImplementation()!
+    bridge.storageGet.mockImplementation(async (key) => {
+      if (key === 'dbdoc.recent') throw new Error('local records unavailable')
+      return read(key)
+    })
+    const result = await loadDocumentList(api)
+    expect(keys(result)).toEqual([['online', 'main'], ['online', 'live'], ['offline', 'shop']].map((pair) => JSON.stringify(pair)).sort())
+    expect(result.issues.join()).toContain('local records unavailable')
+    expect(result.cacheEntries.get(JSON.stringify(['online', 'main']))?.state).toBe('ready')
+  })
+
+  it('目录失败保留缓存和配置默认库，继续读取其他在线连接，不尝试历史库会话', async () => {
+    const { api, hosts, bridge } = fixture()
+    hosts.push({ connectionId: 'other-online', name: '其他在线环境', dbType: 'mysql', database: 'fallback', connected: true })
+    bridge.queryData.mockImplementation(async (request) => {
+      if (request.connectionId === 'online') throw new Error('directory permission denied')
+      return { columns: [{ name: 'database_name' }], rows: [['available']], truncated: false }
+    })
+    const result = await loadDocumentList(api)
+    expect(keys(result)).toContain(JSON.stringify(['online', 'main']))
+    expect(keys(result)).toContain(JSON.stringify(['other-online', 'available']))
+    expect(keys(result)).toContain(JSON.stringify(['other-online', 'fallback']))
+    expect(result.issues.join()).toContain('directory permission denied')
+    expect(bridge.queryData.mock.calls.map(([request]) => [request.connectionId, request.database])).toEqual([
+      ['online', undefined], ['other-online', undefined]
+    ])
+  })
+
+  it('过滤宿主配置、当前上下文和目录中的系统库，保留相似名称业务库', async () => {
+    const { api, hosts, bridge } = fixture()
+    hosts.splice(0, hosts.length, { connectionId: 'cloud', name: '云数据库', dbType: 'mysql', database: 'mysql', connected: true })
+    bridge.queryData.mockResolvedValue({
+      columns: [{ name: 'database_name' }],
+      rows: [['MYSQL'], ['__CDB_RECYCLE_BIN__'], ['mysql_business'], ['business']], truncated: false
+    })
+    const result = await loadDocumentList(api, { connectionId: 'cloud', database: 'information_schema', dbType: 'mysql' })
+    expect(keys(result)).toContain(JSON.stringify(['cloud', 'mysql_business']))
+    expect(keys(result)).toContain(JSON.stringify(['cloud', 'business']))
+    expect(documentResources(result.connections).some((document) => ['mysql', '__cdb_recycle_bin__', 'information_schema'].includes(document.database.toLowerCase()))).toBe(false)
+  })
+
+  it('过期请求停止发现目录，不读取表结构或写入同步时间', async () => {
+    const { api, bridge } = fixture()
+    const result = await loadDocumentList(api, {}, () => false)
+    expect(keys(result)).toContain(JSON.stringify(['online', 'main']))
+    expect(keys(result)).not.toContain(JSON.stringify(['online', 'live']))
+    expect(bridge.queryData).not.toHaveBeenCalled()
+    expect(bridge.storageSet).not.toHaveBeenCalled()
   })
 })
